@@ -13,6 +13,7 @@ import argparse
 import html
 import json
 import os
+import random
 import sys
 import time
 import urllib.error
@@ -400,7 +401,8 @@ def save_state(path, current, shows):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--state", default="state/seats.json", help="soubor se stavem sedadel")
-    ap.add_argument("--interval", type=float, default=15, help="pauza mezi kontrolami v sekundách")
+    ap.add_argument("--interval", type=float, default=40,
+                    help="průměrná pauza mezi kontrolami v sekundách (náhodně ±30 %)")
     ap.add_argument("--duration", type=float, default=0,
                     help="jak dlouho smyčka poběží (s); 0 = jen jedna kontrola, -1 = donekonečna")
     ap.add_argument("--shows-refresh", type=float, default=600,
@@ -461,7 +463,8 @@ def main():
                 telegram(f"⚠️ Cimrman watchdog: 10 chyb po sobě.\n<code>{html.escape(str(exc))[:500]}</code>")
         if deadline is not None and time.monotonic() + args.interval > deadline:
             break
-        time.sleep(args.interval if errors == 0 else min(300, args.interval * 2 ** min(errors, 5)))
+        pause = args.interval * random.uniform(0.7, 1.3)
+        time.sleep(pause if errors == 0 else min(600, args.interval * 2 ** min(errors, 5)))
     if errors and checks == 0:
         sys.exit(1)
 
