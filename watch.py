@@ -21,7 +21,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -46,6 +46,11 @@ SOURCE_LABEL = os.environ.get("SOURCE_LABEL", "")
 NOTIFY_SALE_START = os.environ.get("NOTIFY_SALE_START", "0") == "1"
 # Na PC: při uvolnění rovnou otevřít stránku nákupu ve výchozím prohlížeči.
 OPEN_BROWSER = os.environ.get("OPEN_BROWSER", "0") == "1"
+# Rychlý režim: první hodinu po spuštění prodeje kategorie (1. v měsíci ve 12:00,
+# 17. v 17:00…) se kontroluje častěji – vypršelé košíky tehdy pouštějí místa nejčastěji.
+FAST_INTERVAL = float(os.environ.get("FAST_INTERVAL", "5"))
+FAST_WINDOW_MIN = float(os.environ.get("FAST_WINDOW_MIN", "60"))
+FORCE_FAST = os.environ.get("FAST", "0") == "1"
 # Kolik míst předvybrat v odkazu (userscript goout-predvyber.user.js je pak nakliká). 0 = vypnuto.
 PICK_COUNT = max(0, min(4, int(os.environ.get("PICK_COUNT", "2"))))
 
@@ -125,6 +130,18 @@ def fetch_shows():
     return shows
 
 
+SALE_STARTS = set()  # časy spuštění prodeje veřejných kategorií (plní fetch_seats)
+
+
+def sale_rush():
+    """Vrátí čas spuštění prodeje, pokud právě běží jeho první hodina (nebo začne do minuty)."""
+    t = now()
+    for start in sorted(SALE_STARTS, reverse=True):
+        if start - timedelta(minutes=1) <= t <= start + timedelta(minutes=FAST_WINDOW_MIN):
+            return start
+    return None
+
+
 def fetch_seats(sale_ids):
     """Pro každý prodej: volná sedadla a kategorie, které jsou právě v prodeji.
 
@@ -133,6 +150,7 @@ def fetch_seats(sale_ids):
     (vozíčkářská místa, abonmá apod. jsou na GoOut skrytá).
     """
     result = {}
+    SALE_STARTS.clear()
     ids = list(sale_ids)
     for i in range(0, len(ids), 20):
         chunk = ",".join(ids[i:i + 20])
@@ -143,6 +161,8 @@ def fetch_seats(sale_ids):
             if state not in INACTIVE_SALE_STATES:
                 for did, deal in (sale.get("deals") or {}).items():
                     start = parse_dt(deal.get("start"))
+                    if start and not deal.get("hidden"):
+                        SALE_STARTS.add(start)
                     if deal.get("hidden") or not deal.get("active"):
                         continue
                     if start and start > now():
@@ -320,6 +340,50 @@ def format_status(shows, current):
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- notebook bez dozoru
+
+def keep_awake():
+    """Windows: nedovolí počítači usnout, dokud skript běží (displej smí zhasnout)."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
+        ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+        log("Počítač nebude usínat, dokud hlídání běží (zavřené víko ale notebook uspí podle nastavení Windows).")
+    except Exception as exc:
+        log(f"Zabránit spánku se nepodařilo: {exc}")
+
+
+def alarm():
+    """Zvukové upozornění na PC – v nově otevřené záložce prohlížeč zvuk sám nepustí."""
+    if os.name != "nt":
+        print("", end="", flush=True)
+        return
+    try:
+        import winsound
+        for _ in range(3):
+            winsound.Beep(1000, 250)
+            time.sleep(0.1)
+    except Exception:
+        pass
+
+
+_LAST_OPEN = {}
+OPEN_COOLDOWN = 45  # s – stejné představení znovu neotvírat dřív (v rychlém režimu by naskákalo moc záložek)
+
+
+def open_buy_page(sale_id, url):
+    """Otevře stránku nákupu (userscript pak místa nakliká). Vrací True, když opravdu otevřel."""
+    t = time.monotonic()
+    if t - _LAST_OPEN.get(sale_id, -1e9) < OPEN_COOLDOWN:
+        log("Stránka tohoto představení se otevírala před chvílí, znovu ji neotvírám.")
+        return False
+    _LAST_OPEN[sale_id] = t
+    webbrowser.open(url)
+    return True
+
+
 # ---------------------------------------------------------------- Telegram
 
 def telegram(text, button_url=None):
@@ -402,9 +466,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--state", default="state/seats.json", help="soubor se stavem sedadel")
     ap.add_argument("--interval", type=float, default=40,
-                    help="průměrná pauza mezi kontrolami v sekundách (náhodně ±30 %)")
+                    help="průměrná pauza mezi kontrolami v sekundách (náhodně ±30 %%)")
     ap.add_argument("--duration", type=float, default=0,
                     help="jak dlouho smyčka poběží (s); 0 = jen jedna kontrola, -1 = donekonečna")
+    ap.add_argument("--fast", action="store_true", default=FORCE_FAST,
+                    help="pořád rychlý režim (jinak se zapíná sám první hodinu po spuštění prodeje)")
+    ap.add_argument("--fast-interval", type=float, default=FAST_INTERVAL,
+                    help="pauza v rychlém režimu v sekundách (výchozí 5)")
     ap.add_argument("--shows-refresh", type=float, default=600,
                     help="jak často znovu načíst seznam představení (s)")
     ap.add_argument("--status", action="store_true", help="vypsat aktuální volná místa a skončit")
@@ -425,6 +493,9 @@ def main():
         print(format_status(shows, fetch_seats(shows)))
         return
 
+    if OPEN_BROWSER:
+        keep_awake()
+
     prev = load_state(args.state)
     if prev is None:
         log("Žádný předchozí stav – první kontrola jen zapíše, co je teď volné.")
@@ -435,6 +506,8 @@ def main():
 
     deadline = None if args.duration < 0 else time.monotonic() + args.duration
     checks = errors = 0
+    fast_was = None
+    interval = args.interval
     while True:
         try:
             if time.monotonic() - shows_at > args.shows_refresh:
@@ -447,7 +520,8 @@ def main():
                         f"uvolněno={alert['freed']} prodej={alert['opened']}")
                     url = buy_url(alert)
                     if OPEN_BROWSER and url and alert["freed"]:
-                        webbrowser.open(url)
+                        if open_buy_page(alert["sale_id"], url):
+                            alarm()
                     telegram(format_alert(alert), button_url=url)
             first_run = False
             prev = {sid: {"seats": list(c["seats"]), "deals": list(c["deals"])} for sid, c in current.items()}
@@ -461,9 +535,19 @@ def main():
             log(f"Chyba: {exc}")
             if errors == 10:
                 telegram(f"⚠️ Cimrman watchdog: 10 chyb po sobě.\n<code>{html.escape(str(exc))[:500]}</code>")
-        if deadline is not None and time.monotonic() + args.interval > deadline:
+        rush = sale_rush()
+        fast = args.fast or rush is not None
+        if fast != fast_was:
+            if fast:
+                why = "ručně zapnutý" if args.fast else f"první hodina prodeje od {rush:%d.%m. %H:%M}"
+                log(f"Rychlý režim ({why}): kontrola každých ~{args.fast_interval:g} s")
+            elif fast_was is not None:
+                log(f"Rychlý režim skončil, zpět na ~{args.interval:g} s")
+            fast_was = fast
+        interval = args.fast_interval if fast else args.interval
+        if deadline is not None and time.monotonic() + interval > deadline:
             break
-        pause = args.interval * random.uniform(0.7, 1.3)
+        pause = interval * random.uniform(0.7, 1.3)
         time.sleep(pause if errors == 0 else min(600, args.interval * 2 ** min(errors, 5)))
     if errors and checks == 0:
         sys.exit(1)
