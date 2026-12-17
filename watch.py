@@ -14,6 +14,7 @@ import html
 import json
 import os
 import random
+import re
 import sys
 import time
 import urllib.error
@@ -183,6 +184,7 @@ def fetch_seats(sale_ids):
 
 
 _HALLS = {}
+SIDE_WEIGHT = 0.35  # jak moc vadí místo stranou: 0,35 ≈ 3 místa do strany = o řadu dál
 
 
 def hall_layout(hall_id):
@@ -193,6 +195,10 @@ def hall_layout(hall_id):
         try:
             data = get_json(f"{SERVICES}/feeder/halls/v1/hall?hallId={hall_id}&language=cs&details=true", attempts=2)
             blocks = {str(k): v for k, v in (data.get("blocks") or {}).items()}
+            stage = next((s for s in (data.get("symbols") or {}).values()
+                          if re.search(r"jevi|p[óo]dium|pl[áa]tno|stage|scéna", s.get("text") or s.get("localText") or "", re.I)), None)
+            sx = stage["left"] + (stage.get("width") or 0) / 2 if stage else (data.get("width") or 0) / 2
+            sy = stage["top"] + (stage.get("height") or 0) / 2 if stage else 0
             layout = {}
             for seat in data.get("seats") or []:
                 block = blocks.get(str(seat.get("blockId")), {})
@@ -200,6 +206,8 @@ def hall_layout(hall_id):
                     block.get("localText") or block.get("name") or "",
                     seat.get("row") if block.get("hasRows", True) else None,
                     seat.get("index"),
+                    # horší = větší: vzdálenost od jeviště + SIDE_WEIGHT × vzdálenost od jeho osy
+                    abs((seat.get("top") or 0) - sy) + SIDE_WEIGHT * abs((seat.get("left") or 0) - sx),
                 )
             _HALLS[hall_id] = layout
         except Exception as exc:
@@ -217,7 +225,7 @@ def describe_seats(seat_ids, layout):
         if not info:
             unknown += 1
             continue
-        block, row, num = info
+        block, row, num, _ = info
         groups[(block, row)].append(num)
     out = []
     for (block, row), nums in sorted(groups.items(), key=lambda kv: (kv[0][0], kv[0][1] or 0)):
@@ -231,28 +239,35 @@ def describe_seats(seat_ids, layout):
 
 
 def pick_seats(seat_ids, layout, count):
-    """Vybere až `count` míst k předvýběru – přednostně souvislou řadu vedle sebe."""
+    """Vybere až `count` míst k předvýběru: přednostně souvisle vedle sebe, co nejvíc vepředu
+    a uprostřed řady. Když `count` vedle sebe není, vezme nejdelší souvislý úsek a doplní
+    nejlepšími zbylými místy."""
     if count <= 0 or not seat_ids:
         return []
-    def key(sid):
-        block, row, num = layout.get(str(sid), ("~", None, None))
-        return (block, row or 0, num or 0)
-    ordered = sorted(seat_ids, key=key)
-    best = ordered[:1]
-    run = ordered[:1]
-    for prev, cur in zip(ordered, ordered[1:]):
-        a, b = key(prev), key(cur)
-        if a[:2] == b[:2] and b[2] - a[2] == 1 and str(cur) in layout:
-            run = run + [cur]
-        else:
-            run = [cur]
-        if len(run) > len(best):
-            best = run
-        if len(best) >= count:
-            break
-    if len(best) < count:  # nejsou vedle sebe – doplň dalšími
-        best = best + [x for x in ordered if x not in best][: count - len(best)]
-    return best[:count]
+    def info(sid):
+        return layout.get(str(sid), ("~", None, None, float("inf")))
+    score = lambda sid: info(sid)[3]
+    by_row = defaultdict(list)
+    for sid in seat_ids:
+        block, row, num, _ = info(sid)
+        if row is not None and num is not None:
+            by_row[(block, row)].append(sid)
+    best, best_key = [], None
+    for sids in by_row.values():
+        sids.sort(key=lambda s: info(s)[2])
+        runs, run = [], sids[:1]
+        for prev, cur in zip(sids, sids[1:]):
+            run = run + [cur] if info(cur)[2] - info(prev)[2] == 1 else [cur]
+            runs.append(run)
+        runs.append(sids[:1])
+        for run in runs:
+            for i in range(max(1, len(run) - count + 1)):
+                win = run[i:i + count]
+                k = (-len(win), sum(map(score, win)) / len(win))
+                if best_key is None or k < best_key:
+                    best, best_key = win, k
+    rest = sorted((s for s in seat_ids if s not in best), key=score)
+    return (best + rest)[:count]
 
 
 def buy_url(alert):
