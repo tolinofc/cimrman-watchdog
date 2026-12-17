@@ -370,16 +370,16 @@ def alarm():
 
 
 _LAST_OPEN = {}
-OPEN_COOLDOWN = 45  # s – stejné představení znovu neotvírat dřív (v rychlém režimu by naskákalo moc záložek)
+OPEN_COOLDOWN = 45  # s – stejná místa (stejný odkaz) znovu neotvírat dřív; jiná místa se otevřou hned
 
 
 def open_buy_page(sale_id, url):
     """Otevře stránku nákupu (userscript pak místa nakliká). Vrací True, když opravdu otevřel."""
     t = time.monotonic()
-    if t - _LAST_OPEN.get(sale_id, -1e9) < OPEN_COOLDOWN:
-        log("Stránka tohoto představení se otevírala před chvílí, znovu ji neotvírám.")
+    if t - _LAST_OPEN.get(url, -1e9) < OPEN_COOLDOWN:
+        log("Stejná místa se otevírala před chvílí, znovu je neotvírám.")
         return False
-    _LAST_OPEN[sale_id] = t
+    _LAST_OPEN[url] = t
     webbrowser.open(url)
     return True
 
